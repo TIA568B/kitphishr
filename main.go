@@ -23,6 +23,7 @@ var concurrency int
 var to int
 var defaultOutputDir string
 var ua string
+var feedList string
 var index *os.File
 
 func main() {
@@ -33,8 +34,15 @@ func main() {
 	flag.BoolVar(&downloadKits, "d", false, "option to download suspected phishing kits")
 	flag.StringVar(&ua, "u", userAgent, "User-Agent for requests")
 	flag.StringVar(&defaultOutputDir, "o", "kits", "directory to save output files")
+	flag.StringVar(&feedList, "feeds", "all", "comma separated feeds to use when no URLs are piped in: "+strings.Join(feedNames(), ", ")+", or all")
 
 	flag.Parse()
+
+	feeds, err := SelectFeeds(feedList)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s\n", err)
+		os.Exit(2)
+	}
 
 	client := MakeClient()
 
@@ -44,7 +52,7 @@ func main() {
 
 	// create the output directory, ready to save files to
 	if downloadKits {
-		err := os.MkdirAll(defaultOutputDir, os.ModePerm)
+		err = os.MkdirAll(defaultOutputDir, os.ModePerm)
 		if err != nil {
 			fmt.Printf("There was an error creating the output directory : %s\n", err)
 			os.Exit(1)
@@ -194,10 +202,10 @@ func main() {
 		}()
 	}
 
-	// get input either from user or phishtank
-	input, err := GetUserInput()
+	// get input either from the user or the phishing feeds
+	input, err := GetUserInput(feeds)
 	if err != nil {
-		fmt.Printf("There was an error getting URLS from PhishTank.\n")
+		fmt.Fprintf(os.Stderr, "There was an error getting URLs from the phishing feeds: %s\n", err)
 		os.Exit(3)
 	}
 
