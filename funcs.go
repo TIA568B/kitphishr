@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/ioutil"
 	"net"
 	"net/http"
@@ -49,70 +50,188 @@ func NewResponse(httpresp *http.Response, url string) Response {
 	return resp
 }
 
-/*
-iterate over a list of functions to pull the latest
-phishfeed urls from each source. this provides an easy
-template to add more sources when they're identified
-*/
-func GetPhishURLsFromManyFeeds() ([]PhishUrls, error) {
+// feedUA is the User-Agent sent to the phishing feeds.
+const feedUA = "kitphishr/1.0"
 
-	fetchFns := []fetchFn{
-		getPhishTankURLs,
-		getOpenPhishURLs,
-		getNewLinksToday,
-		getPhishStatsInfo,
+// feedTimeout caps how long one feed may take, so a stalled feed
+// can't stop kitphishr from scanning.
+const feedTimeout = 120 * time.Second
+
+type feed struct {
+	name  string
+	fetch fetchFn
+}
+
+/*
+the phishing feeds kitphishr knows about. to add a source, write
+a fetch function and add it here with a short name for -feeds
+*/
+var allFeeds = []feed{
+	{"phishtank", getPhishTankURLs},
+	{"openphish", getOpenPhishURLs},
+	{"github", getNewLinksToday},
+	{"phishstats", getPhishStatsInfo},
+}
+
+func feedNames() []string {
+	names := make([]string, 0, len(allFeeds))
+	for _, f := range allFeeds {
+		names = append(names, f.name)
+	}
+	return names
+}
+
+/*
+turn a comma separated list of feed names (from -feeds) into feeds.
+an empty list or "all" selects every feed
+*/
+func SelectFeeds(list string) ([]feed, error) {
+	list = strings.TrimSpace(strings.ToLower(list))
+	if list == "" || list == "all" {
+		return allFeeds, nil
 	}
 
-	phishing_urls := make(chan PhishUrls)
-	out := make([]PhishUrls, 0)
+	var out []feed
+	chosen := make(map[string]bool)
+	for _, name := range strings.Split(list, ",") {
+		name = strings.TrimSpace(name)
+		if name == "" || chosen[name] {
+			continue
+		}
+		found := false
+		for _, f := range allFeeds {
+			if f.name == name {
+				out = append(out, f)
+				found = true
+				break
+			}
+		}
+		if !found {
+			return nil, fmt.Errorf("unknown feed %q (choose from: %s)", name, strings.Join(feedNames(), ", "))
+		}
+		chosen[name] = true
+	}
+	if len(out) == 0 {
+		return nil, errors.New("no feeds selected")
+	}
+	return out, nil
+}
+
+/*
+GET a feed with a timeout and our user-agent, and make sure it
+answered 200 OK. the caller must close the body
+*/
+func fetchFeed(feedURL string) (*http.Response, error) {
+	client := &http.Client{Timeout: feedTimeout}
+
+	req, err := http.NewRequest("GET", feedURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", feedUA)
+
+	res, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if res.StatusCode != http.StatusOK {
+		res.Body.Close()
+		return nil, fmt.Errorf("HTTP %d", res.StatusCode)
+	}
+	return res, nil
+}
+
+/*
+fetch the given feeds in parallel. a feed that fails is reported
+(with -v) and skipped; an error is returned only if no feed gave
+any urls
+*/
+func GetPhishURLsFromManyFeeds(feeds []feed) ([]PhishUrls, error) {
+
+	type result struct {
+		name string
+		urls []PhishUrls
+		err  error
+	}
+
+	results := make(chan result)
 
 	var wg sync.WaitGroup
-	for _, fn := range fetchFns {
+	for _, f := range feeds {
 		wg.Add(1)
-		fetch := fn
-		go func() {
+		go func(f feed) {
 			defer wg.Done()
-			resp, err := fetch()
-			if err != nil {
-				return
-			}
-			for _, r := range resp {
-				phishing_urls <- r
-			}
-		}()
+			urls, err := f.fetch()
+			results <- result{f.name, urls, err}
+		}(f)
 	}
 
 	go func() {
 		wg.Wait()
-		close(phishing_urls)
+		close(results)
 	}()
 
-	for w := range phishing_urls {
-		out = append(out, PhishUrls{URL: w.URL})
+	out := make([]PhishUrls, 0)
+	var failed []string
+
+	for r := range results {
+		if r.err != nil {
+			failed = append(failed, r.name)
+			if verbose {
+				fmt.Fprintf(os.Stderr, "feed %s failed, skipping it: %s\n", r.name, r.err)
+			}
+			continue
+		}
+		if verbose {
+			fmt.Fprintf(os.Stderr, "feed %s gave %d urls\n", r.name, len(r.urls))
+		}
+		for _, u := range r.urls {
+			if u.URL != "" {
+				out = append(out, PhishUrls{URL: u.URL})
+			}
+		}
+	}
+
+	if len(out) == 0 {
+		if len(failed) > 0 {
+			return out, fmt.Errorf("no urls from any feed (failed: %s)", strings.Join(failed, ", "))
+		}
+		return out, errors.New("no urls from any feed")
 	}
 
 	return out, nil
+}
 
+// read a feed that lists one url per line
+func getLineFeed(feedURL string) ([]PhishUrls, error) {
+
+	res, err := fetchFeed(feedURL)
+	if err != nil {
+		return nil, err
+	}
+	defer res.Body.Close()
+
+	out := make([]PhishUrls, 0)
+	sc := bufio.NewScanner(res.Body)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		out = append(out, PhishUrls{URL: line})
+	}
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func getOpenPhishURLs() ([]PhishUrls, error) {
+	return getLineFeed("https://openphish.com/feed.txt")
+}
 
-	phishfeed := "https://openphish.com/feed.txt"
-
-	res, err := http.Get(phishfeed)
-	if err != nil {
-		return []PhishUrls{}, err
-	}
-
-	defer res.Body.Close()
-	sc := bufio.NewScanner(res.Body)
-
-	out := make([]PhishUrls, 0)
-
-	for sc.Scan() {
-		out = append(out, PhishUrls{URL: sc.Text()})
-	}
-	return out, nil
+func getNewLinksToday() ([]PhishUrls, error) {
+	return getLineFeed("https://raw.githubusercontent.com/mitchellkrogza/Phishing.Database/master/phishing-links-NEW-today.txt")
 }
 
 func getPhishTankURLs() ([]PhishUrls, error) {
@@ -124,73 +243,55 @@ func getPhishTankURLs() ([]PhishUrls, error) {
 		phishfeed = fmt.Sprintf("http://data.phishtank.com/data/%s/online-valid.json", apiKey)
 	}
 
-	client := &http.Client{}
-
-	req, err := http.NewRequest("GET", phishfeed, nil)
+	res, err := fetchFeed(phishfeed)
 	if err != nil {
-		return []PhishUrls{}, err
+		return nil, err
 	}
-
-	req.Header.Set("User-Agent", "kitphishr/1.0")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return []PhishUrls{}, err
-	}
-
-	defer resp.Body.Close()
+	defer res.Body.Close()
 
 	var urls []PhishUrls
-	buf := new(bytes.Buffer)
-	buf.ReadFrom(resp.Body)
-	respByte := buf.Bytes()
-	if err := json.Unmarshal(respByte, &urls); err != nil {
-		return []PhishUrls{}, err
+	if err := json.NewDecoder(res.Body).Decode(&urls); err != nil {
+		return nil, err
 	}
 	return urls, nil
 }
 
-func getNewLinksToday() ([]PhishUrls, error) {
-
-	phishfeed := "https://raw.githubusercontent.com/mitchellkrogza/Phishing.Database/master/phishing-links-NEW-today.txt"
-
-	res, err := http.Get(phishfeed)
-	if err != nil {
-		return []PhishUrls{}, err
-	}
-
-	defer res.Body.Close()
-	sc := bufio.NewScanner(res.Body)
-
-	out := make([]PhishUrls, 0)
-
-	for sc.Scan() {
-		out = append(out, PhishUrls{URL: sc.Text()})
-	}
-	return out, nil
-}
-
 func getPhishStatsInfo() ([]PhishUrls, error) {
 
-	phishfeed := "https://phishstats.info/phish_score.csv"
-	out := make([]PhishUrls, 0)
-
-	res, err := http.Get(phishfeed)
+	res, err := fetchFeed("https://phishstats.info/phish_score.csv")
 	if err != nil {
-		return []PhishUrls{}, err
+		return nil, err
 	}
-
 	defer res.Body.Close()
+
 	reader := csv.NewReader(res.Body)
 	reader.Comma = ','
 	reader.Comment = '#'
-	data, err := reader.ReadAll()
-	if err != nil {
-		return []PhishUrls{}, err
-	}
+	reader.FieldsPerRecord = -1 // rows may vary in length
+	reader.LazyQuotes = true
 
-	for _, row := range data {
-		out = append(out, PhishUrls{URL: row[2]})
+	out := make([]PhishUrls, 0)
+	for {
+		row, err := reader.Read()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			// skip a malformed row rather than lose the whole feed
+			if _, ok := err.(*csv.ParseError); ok {
+				continue
+			}
+			return nil, err
+		}
+		// the url is the third column; skip rows that don't have one
+		if len(row) < 3 {
+			continue
+		}
+		u := strings.TrimSpace(row[2])
+		if u == "" {
+			continue
+		}
+		out = append(out, PhishUrls{URL: u})
 	}
 	return out, nil
 }
@@ -200,14 +301,14 @@ get a list of urls either from the user
 piping into this program, or fetch the latest
 phishing urls from phishtank
 */
-func GetUserInput() ([]PhishUrls, error) {
+func GetUserInput(feeds []feed) ([]PhishUrls, error) {
 
 	var urls []PhishUrls
 
 	// if nothing on stdin, default getting input from phishtank
 	if termutil.Isatty(os.Stdin.Fd()) {
 
-		phishfeeds, err := GetPhishURLsFromManyFeeds()
+		phishfeeds, err := GetPhishURLsFromManyFeeds(feeds)
 		if err != nil {
 			return urls, err
 		}

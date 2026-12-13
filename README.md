@@ -17,6 +17,10 @@ or simply
 
 `$ kitphishr`
 
+A feed that fails (down, blocked, changed format) is skipped and the others are still used; run with `-v` to see which feeds worked. To leave a feed out:
+
+`$ kitphishr -feeds openphish,github,phishstats`
+
 ## Demo
 
 
@@ -29,6 +33,10 @@ or simply
     set the concurrency level (default 50)
 
 -d  option to download suspected phishing kits
+
+-feeds string
+    comma separated feeds to use when no URLs are piped in:
+    phishtank, openphish, github, phishstats, or all (default "all")
 
 -o string
     directory to save output files (default "kits")

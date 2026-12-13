@@ -8,11 +8,11 @@ Two files (`main.go`, `funcs.go`), one package (`main`), ~670 lines of Go.
 flowchart LR
     subgraph Input
         STDIN[/stdin URLs/]
-        subgraph Feeds["GetPhishURLsFromManyFeeds (parallel)"]
-            PT[getPhishTankURLs<br/>phishtank JSON<br/>PT_API_KEY]
-            OP[getOpenPhishURLs<br/>openphish feed.txt]
-            NL[getNewLinksToday<br/>Phishing.Database txt]
-            PS[getPhishStatsInfo<br/>phishstats CSV col 2]
+        subgraph Feeds["GetPhishURLsFromManyFeeds (parallel, chosen with -feeds)"]
+            PT[phishtank: getPhishTankURLs<br/>JSON, PT_API_KEY]
+            OP[openphish: getOpenPhishURLs<br/>feed.txt]
+            NL[github: getNewLinksToday<br/>Phishing.Database txt]
+            PS[phishstats: getPhishStatsInfo<br/>CSV col 2]
         end
     end
 
@@ -60,6 +60,7 @@ Shutdown order in `main`: `close(targets)` → `wg.Wait()` → `close(responses)
 ```mermaid
 flowchart TD
     main --> flag.Parse
+    main --> SelectFeeds
     main --> MakeClient
     main --> GetUserInput
     main --> GenerateTargets
@@ -73,6 +74,11 @@ flowchart TD
     GetPhishURLsFromManyFeeds --> getOpenPhishURLs
     GetPhishURLsFromManyFeeds --> getNewLinksToday
     GetPhishURLsFromManyFeeds --> getPhishStatsInfo
+    getOpenPhishURLs --> getLineFeed
+    getNewLinksToday --> getLineFeed
+    getLineFeed --> fetchFeed
+    getPhishTankURLs --> fetchFeed
+    getPhishStatsInfo --> fetchFeed
 
     AttemptTarget --> NewResponse
     ZipFromDir --> goquery["goquery.NewDocumentFromReader"]
@@ -82,7 +88,7 @@ flowchart TD
     classDef file_funcs fill:#dcfce7,stroke:#166534;
     classDef ext fill:#f3f4f6,stroke:#6b7280,stroke-dasharray:3 3;
     class main file_main;
-    class MakeClient,GetUserInput,GenerateTargets,AttemptTarget,ZipFromDir,SaveResponse,GetPhishURLsFromManyFeeds,getPhishTankURLs,getOpenPhishURLs,getNewLinksToday,getPhishStatsInfo,NewResponse,fileExists file_funcs;
+    class SelectFeeds,getLineFeed,fetchFeed,MakeClient,GetUserInput,GenerateTargets,AttemptTarget,ZipFromDir,SaveResponse,GetPhishURLsFromManyFeeds,getPhishTankURLs,getOpenPhishURLs,getNewLinksToday,getPhishStatsInfo,NewResponse,fileExists file_funcs;
     class flag.Parse,isatty,goquery ext;
 ```
 
@@ -118,6 +124,7 @@ classDiagram
 | `verbose` | `-v` | false | logging throughout `main` |
 | `downloadKits` | `-d` | false | creates output dir, enables `tosave` path |
 | `ua` | `-u` | Chrome 80 UA | `AttemptTarget` (feeds use `kitphishr/1.0`) |
+| `feedList` | `-feeds` | `all` | `SelectFeeds` (feeds used when stdin is a TTY) |
 | `defaultOutputDir` | `-o` | `kits` | `main` (mkdir, index), `SaveResponse` |
 | `index` | — | `kits/index` | save workers append CSV lines |
 
@@ -127,10 +134,8 @@ classDiagram
 - `github.com/andrew-d/go-termutil` — TTY detection in `GetUserInput`
 - `github.com/gookit/color` — coloured verbose output in `main`
 
-## Notes spotted while mapping
+## Notes
 
 - `MakeClient` sets `InsecureSkipVerify: true` (intentional for scanning phishing hosts).
-- Feed fetchers use `http.Get` / a bare `http.Client` with no timeout, unlike the scan client.
-- `getPhishStatsInfo` indexes `row[2]` without a length check — a short CSV row would panic.
-- `GetPhishURLsFromManyFeeds` never returns an error; failed feeds are silently skipped, so `main`'s "error getting URLs from PhishTank" exit path is effectively unreachable for the feed case.
+- Feeds go through `fetchFeed`: 120s timeout, `kitphishr/1.0` UA, non-200 is an error. A failed feed is skipped (reported with `-v`); `GetPhishURLsFromManyFeeds` errors only if no feed gives any URLs.
 - `ContentLength` is `-1` for chunked responses, so direct `.zip` hits without a length header are not treated as zips (they fall through to `ZipFromDir`).
